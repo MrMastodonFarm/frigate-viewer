@@ -1,0 +1,16 @@
+{
+  "name": "frigate-viewer",
+  "version": "1.0.0",
+  "description": "Web frontend for browsing and scrubbing Frigate NVR continuous recordings",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "express": "^5.2.1",
+    "node-fetch": "^3.3.2"
+  }
+}

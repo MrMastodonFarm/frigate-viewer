@@ -1,0 +1,495 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Front Door</title>
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js"></script>
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body {
+  background: #0d0d0d;
+  color: #e0e0e0;
+  font-family: system-ui, sans-serif;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+header {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 16px;
+  background: #181818;
+  border-bottom: 1px solid #2a2a2a;
+  flex-shrink: 0;
+}
+h1 { font-size: 0.85rem; font-weight: 700; letter-spacing: 0.1em; color: #999; }
+select {
+  background: #252525;
+  color: #e0e0e0;
+  border: 1px solid #383838;
+  padding: 5px 10px;
+  border-radius: 5px;
+  font-size: 0.85rem;
+  cursor: pointer;
+}
+#status { font-size: 0.78rem; color: #666; min-width: 100px; }
+.legend { display: flex; gap: 14px; font-size: 0.72rem; color: #777; align-items: center; }
+.li { display: flex; gap: 5px; align-items: center; }
+.dot { width: 8px; height: 8px; border-radius: 2px; }
+#clock {
+  margin-left: auto;
+  font-size: 0.95rem;
+  color: #ccc;
+  font-variant-numeric: tabular-nums;
+  font-family: monospace;
+  min-width: 100px;
+  text-align: right;
+}
+#playerWrap {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #000;
+  min-height: 0;
+}
+video { max-width: 100%; max-height: 100%; display: none; }
+#placeholder { color: #333; font-size: 0.9rem; user-select: none; }
+#timelineSection {
+  flex-shrink: 0;
+  padding: 8px 16px 10px;
+  background: #181818;
+  border-top: 1px solid #2a2a2a;
+}
+#overviewWrap {
+  position: relative;
+  margin-bottom: 5px;
+}
+#overview {
+  width: 100%;
+  height: 14px;
+  display: block;
+  border-radius: 2px;
+  cursor: pointer;
+}
+#hourLabels {
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.62rem;
+  color: #444;
+  margin-bottom: 5px;
+}
+#timeline {
+  width: 100%;
+  height: 52px;
+  cursor: crosshair;
+  border-radius: 3px;
+  display: block;
+  user-select: none;
+}
+#hoverTime { height: 15px; font-size: 0.7rem; color: #555; margin-top: 4px; font-family: monospace; }
+#zoomHint { font-size: 0.65rem; color: #383838; float: right; margin-top: 4px; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>FRONT DOOR</h1>
+  <select id="dateSel"></select>
+  <span id="status"></span>
+  <div class="legend">
+    <div class="li"><div class="dot" style="background:#f80"></div>person</div>
+    <div class="li"><div class="dot" style="background:#0bf"></div>package</div>
+    <div class="li"><div class="dot" style="background:#4a6"></div>other</div>
+    <div class="li"><div class="dot" style="background:#3a5a90"></div>motion</div>
+  </div>
+  <span id="clock">—</span>
+</header>
+
+<div id="playerWrap">
+  <video id="video" controls></video>
+  <div id="placeholder">Click the timeline below to load footage</div>
+</div>
+
+<div id="timelineSection">
+  <canvas id="overview" height="14"></canvas>
+  <div id="hourLabels"></div>
+  <canvas id="timeline" height="52"></canvas>
+  <div id="hoverTime"><span id="hoverTimeText"></span><span id="zoomHint">scroll to zoom · drag to pan</span></div>
+</div>
+
+<script>
+let hls = null;
+let dayData = null;
+let currentHourStart = null;
+
+// View window (Unix timestamps); null until a day is loaded
+let viewStart = null;
+let viewEnd   = null;
+
+// Pan state
+let dragStartX     = null;
+let dragViewStart  = null;
+let dragViewEnd    = null;
+let dragging       = false;
+
+const video       = document.getElementById('video');
+const canvas      = document.getElementById('timeline');
+const ctx         = canvas.getContext('2d');
+const overview    = document.getElementById('overview');
+const octx        = overview.getContext('2d');
+const dateSel     = document.getElementById('dateSel');
+const statusEl    = document.getElementById('status');
+const clockEl     = document.getElementById('clock');
+const placeholder = document.getElementById('placeholder');
+const hoverTimeEl = document.getElementById('hoverTimeText');
+
+// Boot
+(async () => {
+  const dates = await fetch('/api/dates').then(r => r.json());
+  dates.forEach(d => {
+    const o = document.createElement('option');
+    o.value = o.textContent = d;
+    dateSel.appendChild(o);
+  });
+  if (dates.length) await loadDay(dates[0]);
+})();
+
+dateSel.addEventListener('change', e => loadDay(e.target.value));
+
+async function loadDay(dateStr) {
+  const d = new Date(dateStr + 'T00:00:00');
+  const after  = Math.floor(d.getTime() / 1000);
+  const before = after + 86400;
+  statusEl.textContent = 'Loading…';
+  dayData = await fetch(`/api/day?after=${after}&before=${before}`).then(r => r.json());
+  statusEl.textContent = '';
+  viewStart = dayData.day_start;
+  viewEnd   = dayData.day_end;
+  renderHourLabels();
+  drawAll();
+}
+
+// ── Coordinate helpers (use current view window) ──────────────────────────────
+
+function tsToX(ts, W) {
+  return ((ts - viewStart) / (viewEnd - viewStart)) * W;
+}
+function xToTs(x, W) {
+  return viewStart + (x / W) * (viewEnd - viewStart);
+}
+
+// Full-day equivalents for the overview strip
+function tsToXFull(ts, W) {
+  return ((ts - dayData.day_start) / (dayData.day_end - dayData.day_start)) * W;
+}
+
+// ── Hour labels (adapt to zoom level) ─────────────────────────────────────────
+
+function renderHourLabels() {
+  const el = document.getElementById('hourLabels');
+  el.innerHTML = '';
+  if (!dayData) return;
+
+  const span = viewEnd - viewStart; // seconds visible
+  let stepSec;
+  if      (span > 18 * 3600) stepSec = 3 * 3600;
+  else if (span >  9 * 3600) stepSec = 2 * 3600;
+  else if (span >  4 * 3600) stepSec =     3600;
+  else if (span >  2 * 3600) stepSec =  30 * 60;
+  else if (span >      3600) stepSec =  15 * 60;
+  else if (span >  30 * 60)  stepSec =  10 * 60;
+  else                       stepSec =   5 * 60;
+
+  // Snap first label to a grid boundary
+  const first = Math.ceil(viewStart / stepSec) * stepSec;
+  const W = canvas.clientWidth || 800;
+
+  for (let t = first; t <= viewEnd; t += stepSec) {
+    const pct = ((t - viewStart) / (viewEnd - viewStart)) * 100;
+    if (pct < 0 || pct > 100) continue;
+    const s = document.createElement('span');
+    const dt = new Date(t * 1000);
+    if (stepSec >= 3600) {
+      s.textContent = `${String(dt.getHours()).padStart(2,'0')}:00`;
+    } else {
+      s.textContent = `${String(dt.getHours()).padStart(2,'0')}:${String(dt.getMinutes()).padStart(2,'0')}`;
+    }
+    s.style.position = 'absolute';
+    s.style.left = `${pct}%`;
+    s.style.transform = 'translateX(-50%)';
+    el.appendChild(s);
+  }
+  el.style.position = 'relative';
+  el.style.height = '14px';
+}
+
+// ── Drawing ───────────────────────────────────────────────────────────────────
+
+function drawAll(playTs = null) {
+  drawOverview(playTs);
+  drawTimeline(playTs);
+}
+
+function drawOverview(playTs = null) {
+  if (!dayData) return;
+  const W = overview.clientWidth;
+  if (!W) return;
+  overview.width = W;
+  const H = overview.height;
+  const { segments, events } = dayData;
+  const span = dayData.day_end - dayData.day_start;
+
+  octx.fillStyle = '#1a1a1a';
+  octx.fillRect(0, 0, W, H);
+
+  segments.forEach(seg => {
+    const x = tsToXFull(seg.start_time, W);
+    const w = Math.max(1, (seg.duration / span) * W);
+    const i = Math.min(seg.motion / 120, 1);
+    octx.fillStyle = `rgba(55,100,175,${0.15 + i * 0.7})`;
+    octx.fillRect(x, 0, w, H);
+  });
+
+  events.forEach(ev => {
+    const ts = ev.start_time ?? parseFloat(ev.id);
+    const x = tsToXFull(ts, W);
+    octx.fillStyle = ev.label === 'person' ? '#f80' : ev.label === 'package' ? '#0bf' : '#4a6';
+    octx.fillRect(x - 1, H - 4, 2, 4);
+  });
+
+  // Playhead
+  if (playTs !== null) {
+    const x = tsToXFull(playTs, W);
+    octx.fillStyle = 'rgba(255,255,255,0.7)';
+    octx.fillRect(Math.round(x) - 1, 0, 2, H);
+  }
+
+  // View window highlight
+  const vx1 = tsToXFull(viewStart, W);
+  const vx2 = tsToXFull(viewEnd,   W);
+  octx.fillStyle = 'rgba(255,255,255,0.08)';
+  octx.fillRect(vx1, 0, vx2 - vx1, H);
+  octx.strokeStyle = 'rgba(255,255,255,0.35)';
+  octx.lineWidth = 1;
+  octx.strokeRect(vx1 + 0.5, 0.5, vx2 - vx1 - 1, H - 1);
+}
+
+function drawTimeline(playTs = null) {
+  if (!dayData) return;
+  const W = canvas.clientWidth;
+  if (!W) return;
+  canvas.width = W;
+  const H = canvas.height;
+  const { segments, events } = dayData;
+  const span = viewEnd - viewStart;
+
+  ctx.fillStyle = '#1c1c1c';
+  ctx.fillRect(0, 0, W, H);
+
+  // Motion bars
+  segments.forEach(seg => {
+    const x = tsToX(seg.start_time, W);
+    const w = Math.max(1, (seg.duration / span) * W);
+    const i = Math.min(seg.motion / 120, 1);
+    ctx.fillStyle = `rgba(55,100,175,${0.12 + i * 0.75})`;
+    ctx.fillRect(x, 0, w, H - 12);
+  });
+
+  // Grid lines — adapt density to zoom
+  const gridSpan = viewEnd - viewStart;
+  let gridStep;
+  if      (gridSpan > 18 * 3600) gridStep = 3600;
+  else if (gridSpan >  6 * 3600) gridStep = 1800;
+  else if (gridSpan >  2 * 3600) gridStep =  900;
+  else if (gridSpan >      3600) gridStep =  300;
+  else                           gridStep =   60;
+
+  ctx.strokeStyle = '#272727';
+  ctx.lineWidth = 1;
+  const firstGrid = Math.ceil(viewStart / gridStep) * gridStep;
+  for (let t = firstGrid; t <= viewEnd; t += gridStep) {
+    const x = Math.round(tsToX(t, W));
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke();
+  }
+
+  // Event ticks
+  events.forEach(ev => {
+    const ts = ev.start_time ?? parseFloat(ev.id);
+    if (ts < viewStart || ts > viewEnd) return;
+    const x = tsToX(ts, W);
+    ctx.fillStyle = ev.label === 'person' ? '#f80' : ev.label === 'package' ? '#0bf' : '#4a6';
+    ctx.fillRect(x - 1, H - 10, 2, 10);
+  });
+
+  // Loaded hour bracket
+  if (currentHourStart !== null) {
+    const x = tsToX(currentHourStart, W);
+    const w = Math.max(2, (3600 / span) * W);
+    ctx.strokeStyle = 'rgba(255,255,255,0.4)';
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(x + 0.5, 0.5, w, H - 1);
+  }
+
+  // Playhead
+  if (playTs !== null) {
+    const x = tsToX(playTs, W);
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(Math.round(x) - 1, 0, 2, H);
+  }
+}
+
+// ── Zoom (mouse wheel) ────────────────────────────────────────────────────────
+
+canvas.addEventListener('wheel', e => {
+  if (!dayData) return;
+  e.preventDefault();
+  const rect  = canvas.getBoundingClientRect();
+  const pivot = xToTs(e.clientX - rect.left, rect.width); // timestamp under cursor
+  const factor = e.deltaY > 0 ? 1.35 : (1 / 1.35);       // scroll down = zoom out
+  let newStart = pivot - (pivot - viewStart) * factor;
+  let newEnd   = pivot + (viewEnd   - pivot) * factor;
+
+  // Clamp to day bounds
+  if (newStart < dayData.day_start) newStart = dayData.day_start;
+  if (newEnd   > dayData.day_end)   newEnd   = dayData.day_end;
+  // Minimum window: 5 minutes
+  if (newEnd - newStart < 300) return;
+
+  viewStart = newStart;
+  viewEnd   = newEnd;
+  renderHourLabels();
+  drawAll();
+}, { passive: false });
+
+// ── Pan (drag) ────────────────────────────────────────────────────────────────
+
+canvas.addEventListener('mousedown', e => {
+  if (!dayData) return;
+  dragging     = true;
+  dragStartX   = e.clientX;
+  dragViewStart = viewStart;
+  dragViewEnd   = viewEnd;
+  canvas.style.cursor = 'grabbing';
+});
+
+window.addEventListener('mousemove', e => {
+  if (!dragging || !dayData) return;
+  const W    = canvas.clientWidth;
+  const dx   = e.clientX - dragStartX;
+  const dts  = (dx / W) * (dragViewEnd - dragViewStart);
+  let ns = dragViewStart - dts;
+  let ne = dragViewEnd   - dts;
+  if (ns < dayData.day_start) { ne += dayData.day_start - ns; ns = dayData.day_start; }
+  if (ne > dayData.day_end)   { ns -= ne - dayData.day_end;   ne = dayData.day_end;   }
+  viewStart = ns;
+  viewEnd   = ne;
+  renderHourLabels();
+  drawAll();
+});
+
+window.addEventListener('mouseup', e => {
+  if (!dragging) return;
+  dragging = false;
+  canvas.style.cursor = 'crosshair';
+  // If mouse barely moved, treat as a click
+  if (Math.abs(e.clientX - dragStartX) < 5) {
+    const rect = canvas.getBoundingClientRect();
+    loadTimestamp(xToTs(e.clientX - rect.left, rect.width));
+  }
+});
+
+// ── Overview click: jump view ─────────────────────────────────────────────────
+
+overview.addEventListener('click', e => {
+  if (!dayData) return;
+  const rect = overview.getBoundingClientRect();
+  const frac = (e.clientX - rect.left) / rect.width;
+  const center = dayData.day_start + frac * (dayData.day_end - dayData.day_start);
+  const half = (viewEnd - viewStart) / 2;
+  let ns = center - half;
+  let ne = center + half;
+  if (ns < dayData.day_start) { ne += dayData.day_start - ns; ns = dayData.day_start; }
+  if (ne > dayData.day_end)   { ns -= ne - dayData.day_end;   ne = dayData.day_end;   }
+  viewStart = ns;
+  viewEnd   = ne;
+  renderHourLabels();
+  drawAll();
+});
+
+// ── Hover tooltip ─────────────────────────────────────────────────────────────
+
+canvas.addEventListener('mousemove', e => {
+  if (dragging || !dayData) return;
+  const rect = canvas.getBoundingClientRect();
+  const ts = xToTs(e.clientX - rect.left, rect.width);
+  hoverTimeEl.textContent = new Date(ts * 1000).toLocaleTimeString();
+});
+
+canvas.addEventListener('mouseleave', () => { hoverTimeEl.textContent = ''; });
+
+// ── VOD loading ───────────────────────────────────────────────────────────────
+
+function tsToVodInfo(ts) {
+  const d = new Date(ts * 1000);
+  const ym  = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+  const day  = d.getUTCDate();
+  const hour = d.getUTCHours();
+  const seekOffset = d.getUTCMinutes() * 60 + d.getUTCSeconds();
+  const hourStart  = ts - seekOffset;
+  return { url: `/vod/${ym}/${day}/${hour}/front_door/index.m3u8`, seekOffset, hourStart };
+}
+
+async function loadTimestamp(ts) {
+  const { url, seekOffset, hourStart } = tsToVodInfo(ts);
+  currentHourStart = hourStart;
+  drawAll();
+
+  if (hls) { hls.destroy(); hls = null; }
+
+  placeholder.style.display = 'none';
+  video.style.display = 'block';
+  statusEl.textContent = 'Loading…';
+
+  if (Hls.isSupported()) {
+    hls = new Hls({ enableWorker: false });
+    hls.loadSource(url);
+    hls.attachMedia(video);
+    hls.on(Hls.Events.MANIFEST_PARSED, () => {
+      video.currentTime = seekOffset;
+      video.play().catch(() => {});
+      statusEl.textContent = '';
+    });
+    hls.on(Hls.Events.ERROR, (_, data) => {
+      if (data.fatal) statusEl.textContent = 'No footage for this time';
+    });
+  } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+    video.src = url;
+    video.addEventListener('loadedmetadata', () => {
+      video.currentTime = seekOffset;
+      video.play().catch(() => {});
+      statusEl.textContent = '';
+    }, { once: true });
+  }
+}
+
+// ── Playback sync ─────────────────────────────────────────────────────────────
+
+video.addEventListener('timeupdate', () => {
+  if (currentHourStart === null) return;
+  const ts = currentHourStart + video.currentTime;
+  clockEl.textContent = new Date(ts * 1000).toLocaleTimeString();
+  drawAll(ts);
+});
+
+video.addEventListener('ended', () => {
+  if (currentHourStart !== null) loadTimestamp(currentHourStart + 3600);
+});
+
+window.addEventListener('resize', () => { renderHourLabels(); drawAll(); });
+</script>
+</body>
+</html>
